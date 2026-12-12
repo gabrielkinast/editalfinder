@@ -84,7 +84,7 @@ def get_safe_connection_diagnostics() -> Dict[str, Any]:
 
 def test_read_connection() -> Tuple[bool, str]:
     try:
-        _ = supabase.table("organizacao").select("*").limit(1).execute()
+        _ = supabase.table("edital").select("id_edital").limit(1).execute()
         return True, ""
     except Exception as exc:
         return False, str(exc)
