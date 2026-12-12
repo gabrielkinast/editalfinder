@@ -1,0 +1,125 @@
+name: Backend V1 Daily Pipeline
+
+on:
+  schedule:
+    # 03:00 BRT (06:00 UTC) todos os dias
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Modo de execução (apply-staging exige secret SUPABASE_SERVICE_ROLE_KEY)"
+        type: choice
+        default: apply-staging
+        options:
+          - apply-staging
+          - dry-run
+      sources:
+        description: "Opcional: CSV de fontes para rodar (ex.: cnpq,bndes). Vazio = todas as fontes ready"
+        type: string
+        default: ""
+      skip_news:
+        description: "Pular etapa de notícias/pesquisas"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-v1-daily
+  cancel-in-progress: false
+
+jobs:
+  daily-pipeline:
+    name: Pipeline Diário Backend V1
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    defaults:
+      run:
+        working-directory: Projeto/backend
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      EDITALFINDER_ENV: staging
+      EDITALFINDER_EXTENDED_SCHEMA: "true"
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL || secrets.VITE_SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_KEY }}
+      INPUT_MODE: ${{ inputs.mode || 'apply-staging' }}
+      INPUT_SOURCES: ${{ inputs.sources || '' }}
+      INPUT_SKIP_NEWS: ${{ inputs.skip_news || false }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: Projeto/backend/requirements.txt
+
+      - name: Instalar dependências Backend V1
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verificar status de readiness
+        run: python main.py status
+
+      - name: Executar pipeline diário
+        run: |
+          set -euo pipefail
+
+          ARGS=(daily --continue-on-warning)
+          if [ -n "${INPUT_SOURCES}" ]; then
+            ARGS+=(--sources "${INPUT_SOURCES}")
+          fi
+          if [ "${INPUT_SKIP_NEWS}" = "true" ]; then
+            ARGS+=(--skip-news)
+          fi
+
+          if [ "${INPUT_MODE}" = "apply-staging" ] && [ -n "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
+            echo "Modo: apply-staging (com SUPABASE_SERVICE_ROLE_KEY)"
+            export EDITALFINDER_ALLOW_STAGING_APPLY="true"
+            python scripts/test_supabase_connection.py
+            ARGS+=(--apply-staging)
+          else
+            if [ "${INPUT_MODE}" = "apply-staging" ] && [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
+              echo "::warning::Secret SUPABASE_SERVICE_ROLE_KEY não configurado no repositório. Executando em --dry-run até configurar o secret."
+              {
+                echo "> **Aviso:** \`SUPABASE_SERVICE_ROLE_KEY\` ainda não está configurado nos Secrets do GitHub Actions."
+                echo "> O pipeline rodou em modo **\`--dry-run\`** (sem gravar no Supabase). Adicione o secret \`SUPABASE_SERVICE_ROLE_KEY\` em *Settings → Secrets and variables → Actions* para ativar a gravação automática."
+                echo ""
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Modo: dry-run (solicitado)"
+            fi
+            ARGS+=(--dry-run)
+          fi
+
+          python main.py "${ARGS[@]}"
+
+      - name: Publicar resumo no Step Summary
+        if: always()
+        run: |
+          if [ -f audit_reports_main_pipeline/last_run_summary.md ]; then
+            cat audit_reports_main_pipeline/last_run_summary.md >> "$GITHUB_STEP_SUMMARY"
+          elif [ -f audit_reports_main_pipeline/last_run_summary.json ]; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat audit_reports_main_pipeline/last_run_summary.json >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Nenhum relatório last_run_summary encontrado." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload artefatos de auditoria
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-daily-audit-reports
+          path: Projeto/backend/audit_reports_main_pipeline/
+          if-no-files-found: warn
+          retention-days: 14

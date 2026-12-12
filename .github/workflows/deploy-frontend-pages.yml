@@ -1,0 +1,61 @@
+name: Deploy Frontend (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Projeto/frontend/EditalFinder-React/**"
+      - ".github/workflows/deploy-frontend-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-frontend-pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    name: Build e Deploy no GitHub Pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: Projeto/frontend/EditalFinder-React
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Projeto/frontend/EditalFinder-React/package-lock.json
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Rodar testes unitários
+        run: npm test
+
+      - name: Build de produção (GitHub Pages)
+        env:
+          VITE_APP_ENV: production
+          VITE_PUBLIC_SITE_URL: https://gabrielkinast.github.io/editalfinder
+          VITE_AUTH_CALLBACK_URL: https://gabrielkinast.github.io/editalfinder/auth/callback
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_KEY }}
+          VITE_SUPABASE_KEY: ${{ secrets.VITE_SUPABASE_KEY }}
+        run: npm run build
+
+      - name: Publicar dist na branch gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: Projeto/frontend/EditalFinder-React/dist
+          publish_branch: gh-pages
+          commit_message: "deploy(pages): atualiza frontend EditalFinder"
