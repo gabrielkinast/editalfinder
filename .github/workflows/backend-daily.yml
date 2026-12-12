@@ -150,8 +150,9 @@ jobs:
             echo "Modo: apply-staging | Lote ${BATCH_NUM}/${TOTAL_BATCHES} | Fontes: ${BATCH_SOURCES}"
             export SUPABASE_KEY="${SUPABASE_SERVICE_ROLE_KEY}"
             export EDITALFINDER_ALLOW_STAGING_APPLY="true"
+            export ALLOW_DEACTIVATE_REMOVED_ITEMS="true"
             python scripts/test_supabase_connection.py
-            ARGS+=(--apply-staging)
+            ARGS+=(--apply-staging --deactivate-removed --apply-deactivation --deactivation-confidence high)
           else
             if [ "${INPUT_MODE}" = "apply-staging" ] && [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
               echo "::warning::Secret SUPABASE_SERVICE_ROLE_KEY não configurado. Rodando em --dry-run."
@@ -234,7 +235,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARGS=(daily --continue-on-warning --skip-edital)
+          ARGS=(daily --continue-on-warning --skip-edital --skip-experimental-news)
 
           if [ "${INPUT_MODE}" = "apply-staging" ] && [ -n "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
             echo "Modo: apply-staging (Notícias & Pesquisas)"
