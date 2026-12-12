@@ -1,0 +1,20 @@
+# Dependências do Backend V1 (EditalFinder) — compatível com Linux (x86_64 / ARM64) e Windows
+# Uso no servidor: python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+
+# Cliente Supabase + variáveis de ambiente
+supabase>=2.0.0,<3.0.0
+python-dotenv>=1.0.0,<2.0.0
+
+# Coleta HTTP e parsing HTML/XML
+requests>=2.31.0,<3.0.0
+urllib3>=2.0.0,<3.0.0
+certifi>=2024.0.0
+beautifulsoup4>=4.12.0,<5.0.0
+lxml>=5.0.0,<6.0.0
+
+# Extração de texto de PDFs (usada pelo CORE/transformer.py e pdf_enrichment.py)
+pypdf>=4.0.0,<7.0.0
+pdfplumber>=0.11.0,<1.0.0
+
+# Testes (opcional em produção, útil para validação pós-deploy)
+pytest>=8.0.0,<10.0.0
