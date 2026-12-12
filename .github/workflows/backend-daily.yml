@@ -17,6 +17,10 @@ on:
         description: "Opcional: CSV de fontes para rodar em lote único (ex.: cnpq,bndes). Vazio = todas as 90 fontes em 6 lotes paralelos"
         type: string
         default: ""
+      skip_edital:
+        description: "Pular lotes de editais (rodar apenas notícias/pesquisas)"
+        type: boolean
+        default: false
       skip_news:
         description: "Pular etapa de notícias/pesquisas"
         type: boolean
@@ -43,9 +47,13 @@ jobs:
         id: calc
         env:
           INPUT_SOURCES: ${{ inputs.sources || '' }}
+          INPUT_SKIP_EDITAL: ${{ inputs.skip_edital || false }}
           INPUT_SKIP_NEWS: ${{ inputs.skip_news || false }}
         run: |
-          if [ -n "${INPUT_SOURCES}" ]; then
+          if [ "${INPUT_SKIP_EDITAL}" = "true" ]; then
+            echo 'batches=[]' >> "$GITHUB_OUTPUT"
+            echo 'total_batches=0' >> "$GITHUB_OUTPUT"
+          elif [ -n "${INPUT_SOURCES}" ]; then
             echo 'batches=[1]' >> "$GITHUB_OUTPUT"
             echo 'total_batches=1' >> "$GITHUB_OUTPUT"
           else
@@ -61,6 +69,7 @@ jobs:
   edital-batches:
     name: Editais (Lote ${{ matrix.batch }}/${{ needs.plan.outputs.total_batches }})
     needs: plan
+    if: needs.plan.outputs.total_batches != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 150
 
@@ -75,6 +84,7 @@ jobs:
 
     env:
       PYTHONUNBUFFERED: "1"
+      PYTHONPATH: "."
       EDITALFINDER_ENV: staging
       EDITALFINDER_EXTENDED_SCHEMA: "true"
       SUPABASE_URL: ${{ secrets.SUPABASE_URL || secrets.VITE_SUPABASE_URL }}
@@ -196,6 +206,7 @@ jobs:
 
     env:
       PYTHONUNBUFFERED: "1"
+      PYTHONPATH: "."
       EDITALFINDER_ENV: staging
       EDITALFINDER_EXTENDED_SCHEMA: "true"
       SUPABASE_URL: ${{ secrets.SUPABASE_URL || secrets.VITE_SUPABASE_URL }}
