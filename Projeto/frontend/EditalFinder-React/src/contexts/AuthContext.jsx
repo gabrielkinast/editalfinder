@@ -11,12 +11,29 @@ const AuthContext = createContext({});
 const BOOTSTRAP_TIMEOUT_MS = 9000;
 
 function withTimeout(promise, ms, label) {
+  let timerId;
   return Promise.race([
     promise,
     new Promise((_, reject) => {
-      setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms);
+      timerId = setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms);
     }),
-  ]);
+  ]).finally(() => {
+    if (timerId) clearTimeout(timerId);
+  });
+}
+
+function isSameAppUser(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id_usuario === b.id_usuario &&
+    a.auth_user_id === b.auth_user_id &&
+    a.nome === b.nome &&
+    a.nome_email === b.nome_email &&
+    a.tipo_usuario === b.tipo_usuario &&
+    a.nivel_acesso === b.nivel_acesso &&
+    a.status === b.status
+  );
 }
 
 export const AuthProvider = ({ children }) => {
@@ -33,6 +50,13 @@ export const AuthProvider = ({ children }) => {
   useEffect(() => {
     let cancelled = false;
     let authListener = null;
+    let pendingProfileTimer = null;
+    let profileRequestSeq = 0;
+
+    const setUserIfChanged = (nextUser) => {
+      if (cancelled) return;
+      setUser((prev) => (isSameAppUser(prev, nextUser) ? prev : nextUser));
+    };
 
     async function applySessionToUser(session) {
       if (!session?.user?.id) return null;
@@ -56,14 +80,14 @@ export const AuthProvider = ({ children }) => {
       if (cancelled) return;
       if (session?.user?.id) {
         const u = await applySessionToUser(session);
-        if (!cancelled) setUser(u);
+        setUserIfChanged(u);
         return;
       }
 
       if (import.meta.env.DEV) {
         const legacy = authService.hydrateDevLegacyFromCache();
         if (!cancelled && legacy) {
-          setUser(legacy);
+          setUserIfChanged(legacy);
           return;
         }
       }
@@ -88,7 +112,7 @@ export const AuthProvider = ({ children }) => {
           await withTimeout(initFromSupabase(), BOOTSTRAP_TIMEOUT_MS, 'auth bootstrap');
         } else if (import.meta.env.DEV) {
           const legacy = authService.hydrateDevLegacyFromCache();
-          if (!cancelled && legacy) setUser(legacy);
+          if (!cancelled && legacy) setUserIfChanged(legacy);
           else if (!cancelled) setUser(null);
         } else if (!cancelled) {
           setUser(null);
@@ -107,13 +131,20 @@ export const AuthProvider = ({ children }) => {
     bootstrap();
 
     if (isSupabaseConfigured) {
-      const { data } = supabase.auth.onAuthStateChange(async (event, session) => {
+      // Importante: nunca usar async/await em chamadas supabase.* dentro de onAuthStateChange
+      // (deadlock conhecido no navigator.locks do supabase-js v2 ao trocar de aba / renovar token).
+      const { data } = supabase.auth.onAuthStateChange((event, session) => {
         if (!initDone.current) return;
         if (isAuthCallbackHandling() || shouldDeferAuthBootstrap()) {
           return;
         }
 
         if (event === 'SIGNED_OUT') {
+          profileRequestSeq += 1;
+          if (pendingProfileTimer) {
+            clearTimeout(pendingProfileTimer);
+            pendingProfileTimer = null;
+          }
           setUser(null);
           authService.clearProfileCache();
           return;
@@ -121,20 +152,49 @@ export const AuthProvider = ({ children }) => {
 
         if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
           if (!session?.user?.id) {
+            profileRequestSeq += 1;
+            if (pendingProfileTimer) {
+              clearTimeout(pendingProfileTimer);
+              pendingProfileTimer = null;
+            }
             setUser(null);
             return;
           }
-          if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-            const row = await authService.fetchProfileByAuthUserId(session.user.id);
-            if (row) {
-              const u = authService.buildAppUser(row, session.user.id);
-              authService.persistProfileCache(u);
-              setUser(u);
-            }
-            return;
+
+          const reqSeq = ++profileRequestSeq;
+          if (pendingProfileTimer) {
+            clearTimeout(pendingProfileTimer);
           }
-          const u = await applySessionToUser(session);
-          setUser(u);
+
+          pendingProfileTimer = setTimeout(async () => {
+            pendingProfileTimer = null;
+            if (cancelled || reqSeq !== profileRequestSeq) return;
+            try {
+              if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+                const row = await withTimeout(
+                  authService.fetchProfileByAuthUserId(session.user.id),
+                  BOOTSTRAP_TIMEOUT_MS,
+                  'auth profile refresh',
+                );
+                if (cancelled || reqSeq !== profileRequestSeq) return;
+                if (row) {
+                  const u = authService.buildAppUser(row, session.user.id);
+                  authService.persistProfileCache(u);
+                  setUserIfChanged(u);
+                }
+                return;
+              }
+              const u = await withTimeout(
+                applySessionToUser(session),
+                BOOTSTRAP_TIMEOUT_MS,
+                'auth sign-in profile',
+              );
+              if (cancelled || reqSeq !== profileRequestSeq) return;
+              setUserIfChanged(u);
+            } catch (err) {
+              console.warn('[Auth] deferred profile sync', err);
+            }
+          }, 0);
         }
       });
       authListener = data.subscription;
@@ -142,6 +202,10 @@ export const AuthProvider = ({ children }) => {
 
     return () => {
       cancelled = true;
+      if (pendingProfileTimer) {
+        clearTimeout(pendingProfileTimer);
+        pendingProfileTimer = null;
+      }
       authListener?.unsubscribe();
     };
   }, []);

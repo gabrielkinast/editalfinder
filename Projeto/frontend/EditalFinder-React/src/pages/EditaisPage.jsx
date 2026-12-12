@@ -179,9 +179,11 @@ export default function EditaisPage() {
   }, [prefs.pageSize]);
 
   useEffect(() => {
+    let cancelled = false;
     const loadData = async () => {
       try {
         const data = await dataService.getEditais();
+        if (cancelled) return;
         const arr = Array.isArray(data) ? data : [];
         setAllEditais(arr);
         if (import.meta.env.DEV) {
@@ -215,12 +217,15 @@ export default function EditaisPage() {
         }
       } catch (error) {
         console.error('Erro ao carregar editais:', error?.message || error);
-        setAllEditais([]);
+        if (!cancelled) setAllEditais([]);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
     loadData();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const pagePrefs = useMemo(() => ({

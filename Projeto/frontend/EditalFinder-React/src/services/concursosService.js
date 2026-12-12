@@ -6,6 +6,19 @@ import { supabase, isSupabaseConfigured } from './supabaseClient';
 import { VIEW_CONCURSOS, VIEW_VESTIBULARES } from '../config/env';
 
 const PAGE_SIZE = 800;
+const REQUEST_TIMEOUT_MS = 25000;
+
+function withRequestTimeout(promise, label, ms = REQUEST_TIMEOUT_MS) {
+  let timerId;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timerId = setTimeout(() => reject(new Error(`Timeout ao carregar ${label} (${ms}ms)`)), ms);
+    }),
+  ]).finally(() => {
+    if (timerId) clearTimeout(timerId);
+  });
+}
 
 const ORDER_FALLBACKS = [
   ['atualizado_em', false],
@@ -43,11 +56,14 @@ async function fetchAllFromView(viewName) {
     let from = 0;
     try {
       for (;;) {
-        const { data, error } = await supabase
-          .from(viewName)
-          .select('*')
-          .order(orderCol, { ascending, nullsFirst: false })
-          .range(from, from + PAGE_SIZE - 1);
+        const { data, error } = await withRequestTimeout(
+          supabase
+            .from(viewName)
+            .select('*')
+            .order(orderCol, { ascending, nullsFirst: false })
+            .range(from, from + PAGE_SIZE - 1),
+          viewName,
+        );
 
         if (error) throw error;
         if (!data?.length) break;

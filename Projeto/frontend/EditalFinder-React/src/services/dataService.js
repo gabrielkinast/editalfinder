@@ -31,6 +31,19 @@ import {
 import { filterPublicVisibleEditais } from '../utils/edital/editalVisibility';
 
 const IS_DEV = import.meta.env.DEV;
+const REQUEST_TIMEOUT_MS = 25000;
+
+function withRequestTimeout(promise, label, ms = REQUEST_TIMEOUT_MS) {
+  let timerId;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timerId = setTimeout(() => reject(new Error(`Timeout ao carregar ${label} (${ms}ms)`)), ms);
+    }),
+  ]).finally(() => {
+    if (timerId) clearTimeout(timerId);
+  });
+}
 
 /** Ordenações a tentar quando a view não expõe a primeira coluna. */
 const ORDER_FALLBACKS = [
@@ -64,11 +77,14 @@ async function fetchAllTableRows(tableName, orderColumn = 'criado_em', ascending
   const all = [];
   let from = 0;
   for (;;) {
-    const { data, error } = await supabase
-      .from(tableName)
-      .select('*')
-      .order(orderColumn, { ascending, nullsFirst: false })
-      .range(from, from + PAGE - 1);
+    const { data, error } = await withRequestTimeout(
+      supabase
+        .from(tableName)
+        .select('*')
+        .order(orderColumn, { ascending, nullsFirst: false })
+        .range(from, from + PAGE - 1),
+      tableName,
+    );
 
     if (error) throw error;
     if (!data?.length) break;
@@ -106,11 +122,14 @@ export const dataService = {
       const all = [];
       let from = 0;
       for (;;) {
-        const q = await supabase
-          .from(table)
-          .select('*')
-          .order(orderCol, { ascending: false, nullsFirst: false })
-          .range(from, from + PAGE - 1);
+        const q = await withRequestTimeout(
+          supabase
+            .from(table)
+            .select('*')
+            .order(orderCol, { ascending: false, nullsFirst: false })
+            .range(from, from + PAGE - 1),
+          table,
+        );
 
         if (q.error) throw q.error;
         if (!q.data?.length) break;
