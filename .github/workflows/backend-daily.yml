@@ -14,7 +14,7 @@ on:
           - apply-staging
           - dry-run
       sources:
-        description: "Opcional: CSV de fontes para rodar (ex.: cnpq,bndes). Vazio = todas as fontes ready"
+        description: "Opcional: CSV de fontes para rodar em lote único (ex.: cnpq,bndes). Vazio = todas as 90 fontes em 6 lotes paralelos"
         type: string
         default: ""
       skip_news:
@@ -30,10 +30,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  daily-pipeline:
-    name: Pipeline Diário Backend V1
+  plan:
+    name: Planejar lotes paralelos
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 5
+    outputs:
+      batches: ${{ steps.calc.outputs.batches }}
+      total_batches: ${{ steps.calc.outputs.total_batches }}
+      run_news: ${{ steps.calc.outputs.run_news }}
+    steps:
+      - name: Calcular estratégia de lotes
+        id: calc
+        env:
+          INPUT_SOURCES: ${{ inputs.sources || '' }}
+          INPUT_SKIP_NEWS: ${{ inputs.skip_news || false }}
+        run: |
+          if [ -n "${INPUT_SOURCES}" ]; then
+            echo 'batches=[1]' >> "$GITHUB_OUTPUT"
+            echo 'total_batches=1' >> "$GITHUB_OUTPUT"
+          else
+            echo 'batches=[1,2,3,4,5,6]' >> "$GITHUB_OUTPUT"
+            echo 'total_batches=6' >> "$GITHUB_OUTPUT"
+          fi
+          if [ "${INPUT_SKIP_NEWS}" = "true" ]; then
+            echo 'run_news=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run_news=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  edital-batches:
+    name: Editais (Lote ${{ matrix.batch }}/${{ needs.plan.outputs.total_batches }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: ${{ fromJson(needs.plan.outputs.batches) }}
 
     defaults:
       run:
@@ -48,7 +82,8 @@ jobs:
       SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_KEY }}
       INPUT_MODE: ${{ inputs.mode || 'apply-staging' }}
       INPUT_SOURCES: ${{ inputs.sources || '' }}
-      INPUT_SKIP_NEWS: ${{ inputs.skip_news || false }}
+      BATCH_NUM: ${{ matrix.batch }}
+      TOTAL_BATCHES: ${{ needs.plan.outputs.total_batches }}
 
     steps:
       - name: Checkout
@@ -66,46 +101,69 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Verificar status de readiness
-        run: python main.py status
+      - name: Resolver fontes do lote
+        id: resolve
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
 
-      - name: Executar pipeline diário
+          manual = os.environ.get("INPUT_SOURCES", "").strip()
+          batch_num = int(os.environ["BATCH_NUM"])
+          total = int(os.environ["TOTAL_BATCHES"])
+
+          if manual:
+              selected = [s.strip() for s in manual.split(",") if s.strip()]
+          else:
+              data = json.loads(Path("config/source_readiness.json").read_text(encoding="utf-8"))
+              all_ready = sorted(set(data.get("ready", [])) | set(data.get("ready_with_notes", [])))
+              # Round-robin modulo para distribuir fontes pesadas/internacionais de forma equilibrada
+              selected = all_ready[(batch_num - 1)::total]
+
+          csv_sources = ",".join(selected)
+          print(f"Lote {batch_num}/{total} ({len(selected)} fontes): {csv_sources}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"sources={csv_sources}\n")
+              fh.write(f"count={len(selected)}\n")
+          PY
+
+      - name: Executar lote de editais
+        if: steps.resolve.outputs.count != '0'
+        env:
+          BATCH_SOURCES: ${{ steps.resolve.outputs.sources }}
         run: |
           set -euo pipefail
 
-          ARGS=(daily --continue-on-warning)
-          if [ -n "${INPUT_SOURCES}" ]; then
-            ARGS+=(--sources "${INPUT_SOURCES}")
-          fi
-          if [ "${INPUT_SKIP_NEWS}" = "true" ]; then
-            ARGS+=(--skip-news)
-          fi
+          ARGS=(daily --continue-on-warning --skip-news --sources "${BATCH_SOURCES}")
 
           if [ "${INPUT_MODE}" = "apply-staging" ] && [ -n "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
-            echo "Modo: apply-staging (com SUPABASE_SERVICE_ROLE_KEY)"
+            echo "Modo: apply-staging | Lote ${BATCH_NUM}/${TOTAL_BATCHES} | Fontes: ${BATCH_SOURCES}"
             export SUPABASE_KEY="${SUPABASE_SERVICE_ROLE_KEY}"
             export EDITALFINDER_ALLOW_STAGING_APPLY="true"
             python scripts/test_supabase_connection.py
             ARGS+=(--apply-staging)
           else
             if [ "${INPUT_MODE}" = "apply-staging" ] && [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
-              echo "::warning::Secret SUPABASE_SERVICE_ROLE_KEY não configurado no repositório. Executando em --dry-run até configurar o secret."
-              {
-                echo "> **Aviso:** \`SUPABASE_SERVICE_ROLE_KEY\` ainda não está configurado nos Secrets do GitHub Actions."
-                echo "> O pipeline rodou em modo **\`--dry-run\`** (sem gravar no Supabase). Adicione o secret \`SUPABASE_SERVICE_ROLE_KEY\` em *Settings → Secrets and variables → Actions* para ativar a gravação automática."
-                echo ""
-              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning::Secret SUPABASE_SERVICE_ROLE_KEY não configurado. Rodando em --dry-run."
             else
-              echo "Modo: dry-run (solicitado)"
+              echo "Modo: dry-run | Lote ${BATCH_NUM}/${TOTAL_BATCHES} | Fontes: ${BATCH_SOURCES}"
             fi
             ARGS+=(--dry-run --update-canonical-standardized)
           fi
 
           python main.py "${ARGS[@]}"
 
-      - name: Publicar resumo no Step Summary
+      - name: Publicar resumo do lote no Step Summary
         if: always()
+        env:
+          BATCH_SOURCES: ${{ steps.resolve.outputs.sources }}
         run: |
+          {
+            echo "## Editais — Lote ${BATCH_NUM}/${TOTAL_BATCHES}"
+            echo "**Fontes:** \`${BATCH_SOURCES}\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
           if [ -f audit_reports_main_pipeline/last_run_summary.md ]; then
             cat audit_reports_main_pipeline/last_run_summary.md >> "$GITHUB_STEP_SUMMARY"
           elif [ -f audit_reports_main_pipeline/last_run_summary.json ]; then
@@ -116,11 +174,93 @@ jobs:
             echo "Nenhum relatório last_run_summary encontrado." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload artefatos de auditoria
+      - name: Upload artefatos de auditoria do lote
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: backend-daily-audit-reports
+          name: backend-daily-edital-lote-${{ matrix.batch }}
+          path: Projeto/backend/audit_reports_main_pipeline/
+          if-no-files-found: warn
+          retention-days: 14
+
+  news-research:
+    name: Notícias e Pesquisas
+    needs: plan
+    if: needs.plan.outputs.run_news == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    defaults:
+      run:
+        working-directory: Projeto/backend
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      EDITALFINDER_ENV: staging
+      EDITALFINDER_EXTENDED_SCHEMA: "true"
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL || secrets.VITE_SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_KEY }}
+      INPUT_MODE: ${{ inputs.mode || 'apply-staging' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: Projeto/backend/requirements.txt
+
+      - name: Instalar dependências Backend V1
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Executar pipeline de notícias e pesquisas
+        run: |
+          set -euo pipefail
+
+          ARGS=(daily --continue-on-warning --skip-edital)
+
+          if [ "${INPUT_MODE}" = "apply-staging" ] && [ -n "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
+            echo "Modo: apply-staging (Notícias & Pesquisas)"
+            export SUPABASE_KEY="${SUPABASE_SERVICE_ROLE_KEY}"
+            export EDITALFINDER_ALLOW_STAGING_APPLY="true"
+            python scripts/test_supabase_connection.py
+            ARGS+=(--apply-staging)
+          else
+            echo "Modo: dry-run (Notícias & Pesquisas)"
+            ARGS+=(--dry-run)
+          fi
+
+          python main.py "${ARGS[@]}"
+
+      - name: Publicar resumo de notícias/pesquisas no Step Summary
+        if: always()
+        run: |
+          {
+            echo "## Notícias e Pesquisas"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -f audit_reports_main_pipeline/last_run_summary.md ]; then
+            cat audit_reports_main_pipeline/last_run_summary.md >> "$GITHUB_STEP_SUMMARY"
+          elif [ -f audit_reports_main_pipeline/last_run_summary.json ]; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat audit_reports_main_pipeline/last_run_summary.json >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Nenhum relatório last_run_summary encontrado." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload artefatos de notícias/pesquisas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-daily-news-research
           path: Projeto/backend/audit_reports_main_pipeline/
           if-no-files-found: warn
           retention-days: 14
