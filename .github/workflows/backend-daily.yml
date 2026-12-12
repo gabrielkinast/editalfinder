@@ -97,7 +97,7 @@ jobs:
             else
               echo "Modo: dry-run (solicitado)"
             fi
-            ARGS+=(--dry-run)
+            ARGS+=(--dry-run --update-canonical-standardized)
           fi
 
           python main.py "${ARGS[@]}"
