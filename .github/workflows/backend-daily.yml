@@ -83,6 +83,7 @@ jobs:
 
           if [ "${INPUT_MODE}" = "apply-staging" ] && [ -n "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
             echo "Modo: apply-staging (com SUPABASE_SERVICE_ROLE_KEY)"
+            export SUPABASE_KEY="${SUPABASE_SERVICE_ROLE_KEY}"
             export EDITALFINDER_ALLOW_STAGING_APPLY="true"
             python scripts/test_supabase_connection.py
             ARGS+=(--apply-staging)
